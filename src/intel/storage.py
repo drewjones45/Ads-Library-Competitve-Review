@@ -551,15 +551,34 @@ def _migrate_owned_audience_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE owned_ads ADD COLUMN {col} TEXT")
 
 
+def _migrate_owned_platform_column(conn: sqlite3.Connection) -> None:
+    """Record which ad platform an owned ad came from.
+
+    Every owned ad predating this column came from Meta, the only platform there
+    was, so the default is a statement of fact about those rows and not a guess.
+    The index lives here rather than beside the CREATE TABLE because on an older
+    database that script runs before the column exists.
+    """
+    have = {r[1] for r in conn.execute("PRAGMA table_info(owned_ads)").fetchall()}
+    if not have:
+        return
+    if "platform" not in have:
+        conn.execute(
+            "ALTER TABLE owned_ads ADD COLUMN platform TEXT NOT NULL DEFAULT 'meta'")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_owned_ads_platform ON owned_ads(platform)")
+
+
 def _migrate_owned_perf_tables(conn: sqlite3.Connection) -> None:
     """Create the owned-ad-account performance tables. Additive + idempotent.
 
-    These back the Meta owned-account feature: first-party spend/ROAS joined to
-    creative. Keyed on `platform_ad_id` — the ad account's native `ad.id` — which
+    These back the owned-account feature: first-party spend/ROAS joined to
+    creative. Keyed on `platform_ad_id` — the ad account's native ad id — which
     is NOT the same identifier as the Ad Library's `ad_archive_id`, so these
     tables never join to scraped competitor ads. The owned ads themselves live in
-    the normal `ads`/`creatives` tables under source='meta_owned'; only the
-    account-specific metadata and the metrics live here.
+    the normal `ads`/`creatives` tables under source='<platform>_owned'
+    ('meta_owned', 'tiktok_owned'); only the account-specific metadata and the
+    metrics live here.
     """
     conn.executescript("""
     -- One row per owned ad: account/campaign placement + creative classification.
@@ -597,7 +616,8 @@ def _migrate_owned_perf_tables(conn: sqlite3.Connection) -> None:
       audience_custom TEXT,     -- attached custom-audience names
       optimization_goal TEXT,
       raw_json TEXT,
-      ingested_at TEXT
+      ingested_at TEXT,
+      platform TEXT NOT NULL DEFAULT 'meta'  -- meta | tiktok (adapters/owned_platforms.py)
     );
     CREATE INDEX IF NOT EXISTS idx_owned_ads_comp ON owned_ads(competitor_id);
     CREATE INDEX IF NOT EXISTS idx_owned_ads_stage ON owned_ads(audience_stage);
@@ -644,6 +664,7 @@ def _migrate_owned_perf_tables(conn: sqlite3.Connection) -> None:
     CREATE INDEX IF NOT EXISTS idx_ad_series_bucket ON ad_performance_series(bucket_start);
     """)
     _migrate_owned_audience_columns(conn)
+    _migrate_owned_platform_column(conn)
     _migrate_ad_performance_video_columns(conn)
     _migrate_ad_performance_funnel_columns(conn)
     _migrate_ad_daily_table(conn)
@@ -1229,8 +1250,32 @@ def replace_segment_analytics(
 
 
 # ----------------------------------------------------------------------------
-# Owned Meta ad-account performance (first-party spend/ROAS joined to creative)
+# Owned ad-account performance (first-party spend/ROAS joined to creative)
 # ----------------------------------------------------------------------------
+
+def owned_id_conflict(
+    conn: sqlite3.Connection, platform_ad_id: str, platform: str,
+) -> str | None:
+    """Who else already holds this native ad id, or None if it is free to use.
+
+    Both `owned_ads.platform_ad_id` and `ads.ad_archive_id` are unique across
+    every platform, and each platform mints ids from its own sequence. A clash is
+    very unlikely, but both upserts would resolve one by silently writing one
+    platform's ad over the other's, so a non-Meta ingest asks here first and
+    skips the ad with a warning.
+    """
+    row = conn.execute(
+        "SELECT platform FROM owned_ads WHERE platform_ad_id=?", (platform_ad_id,)
+    ).fetchone()
+    if row and row["platform"] != platform:
+        return f"an owned {row['platform']} ad"
+    row = conn.execute(
+        "SELECT source FROM ads WHERE ad_archive_id=?", (platform_ad_id,)
+    ).fetchone()
+    if row and row["source"] != f"{platform}_owned":
+        return f"a '{row['source']}' ad"
+    return None
+
 
 def upsert_owned_ad(
     conn: sqlite3.Connection,
@@ -1241,6 +1286,7 @@ def upsert_owned_ad(
     account_name: str | None,
     ad_db_id: int | None,
     meta: dict[str, Any],
+    platform: str = "meta",
 ) -> None:
     """Store one owned ad's account/campaign placement + creative classification.
 
@@ -1254,8 +1300,9 @@ def upsert_owned_ad(
         "  creative_id, object_type, creative_class, title, body, cta_type, link_url, "
         "  product_set_id, effective_object_story_id, created_time, "
         "  audience_stage, audience_gender, audience_age, audience_geo, "
-        "  audience_name, audience_custom, optimization_goal, raw_json, ingested_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "  audience_name, audience_custom, optimization_goal, raw_json, ingested_at, "
+        "  platform) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(platform_ad_id) DO UPDATE SET "
         "  competitor_id=excluded.competitor_id, account_id=excluded.account_id, "
         "  account_name=excluded.account_name, ad_db_id=COALESCE(excluded.ad_db_id, owned_ads.ad_db_id), "
@@ -1274,7 +1321,8 @@ def upsert_owned_ad(
         "  audience_name=COALESCE(excluded.audience_name, owned_ads.audience_name), "
         "  audience_custom=COALESCE(excluded.audience_custom, owned_ads.audience_custom), "
         "  optimization_goal=COALESCE(excluded.optimization_goal, owned_ads.optimization_goal), "
-        "  raw_json=excluded.raw_json, ingested_at=excluded.ingested_at",
+        "  raw_json=excluded.raw_json, ingested_at=excluded.ingested_at, "
+        "  platform=excluded.platform",
         (
             platform_ad_id, competitor_id, account_id, account_name, ad_db_id,
             meta.get("ad_name"), meta.get("campaign_id"), meta.get("campaign_name"),
@@ -1289,6 +1337,7 @@ def upsert_owned_ad(
             meta.get("optimization_goal"),
             json.dumps(meta.get("raw")) if meta.get("raw") else None,
             utcnow(),
+            platform,
         ),
     )
 

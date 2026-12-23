@@ -1,7 +1,9 @@
 # Creative Performance Dashboard — Implementation Spec
 
-Everything needed to rebuild the owned-Meta-account creative performance dashboard
-for a different client, in a different environment, from scratch.
+Everything needed to rebuild the owned-account creative performance dashboard for a
+different client, in a different environment, from scratch. Meta is the original
+source and most of this document describes it. TikTok accounts can sit in the same
+report: §12 covers what is different about them and how to add another platform.
 
 Reference implementation in this repo:
 
@@ -9,6 +11,8 @@ Reference implementation in this repo:
 |---|---|
 | Graph API client | [src/intel/adapters/meta_account.py](src/intel/adapters/meta_account.py) |
 | Ingest orchestration | [src/intel/adapters/meta_account_ingest.py](src/intel/adapters/meta_account_ingest.py) |
+| TikTok API client and ingest | [src/intel/adapters/tiktok_account.py](src/intel/adapters/tiktok_account.py), [src/intel/adapters/tiktok_account_ingest.py](src/intel/adapters/tiktok_account_ingest.py) |
+| Platform registry | [src/intel/adapters/owned_platforms.py](src/intel/adapters/owned_platforms.py) |
 | Schema + upserts | [src/intel/storage.py](src/intel/storage.py) |
 | Dashboard build + client app | [src/intel/synthesis/performance_dashboard.py](src/intel/synthesis/performance_dashboard.py) |
 | CLI surface | [src/intel/cli.py:1315-1520](src/intel/cli.py#L1315-L1520) |
@@ -60,6 +64,8 @@ Three design decisions that drive everything else:
 ## 2. Prerequisites
 
 ### 2.1 Meta access
+
+TikTok access is in §12.1.
 
 | Requirement | Detail |
 |---|---|
@@ -238,6 +244,7 @@ run idempotently on every `connect()` — see `_migrate_owned_perf_tables`.
 ```sql
 CREATE TABLE IF NOT EXISTS owned_ads (
   platform_ad_id TEXT PRIMARY KEY,       -- the ad account's native ad.id
+  platform TEXT NOT NULL DEFAULT 'meta', -- key into owned_platforms.PLATFORMS
   competitor_id TEXT REFERENCES competitors(id),
   account_id TEXT,
   account_name TEXT,
@@ -266,6 +273,7 @@ CREATE INDEX idx_owned_ads_comp    ON owned_ads(competitor_id);
 CREATE INDEX idx_owned_ads_stage   ON owned_ads(audience_stage);
 CREATE INDEX idx_owned_ads_class   ON owned_ads(creative_class);
 CREATE INDEX idx_owned_ads_account ON owned_ads(account_id);
+CREATE INDEX idx_owned_ads_platform ON owned_ads(platform);
 ```
 
 Audience facets are **denormalised onto the ad** (an ad belongs to exactly one
@@ -624,6 +632,12 @@ def _pick_windows(conn):
 
 The metric join is then scoped with `AND p.date_start = ? AND p.date_stop = ?`.
 
+That is the rule for Meta alone. Once the database holds another platform,
+`_report_period()` applies it to the windows **every platform in the report has**, so
+90 days of one is never set beside 30 days of another. If no window is shared, the
+report uses the latest one, leaves out the platform that lacks it, and prints the
+`perf-ingest` dates that would bring it in, both in the CLI and on the page.
+
 ### 7.3 Prior-period comparison
 
 The comparison is **not** "these same ads, earlier." Most current ads did not
@@ -632,6 +646,10 @@ growth. `_fetch_prior()` sums over the ads that actually ran *then*, carrying th
 same filter facets (`b`, `ac`, `cl`, `stage`, `gen`, `age`, `geo`) plus their own
 `attribution_json`, so period-over-period deltas re-weight on the same window as
 the current side.
+
+If a platform in the current filter has no data at all in the prior period, the
+deltas show n/a and the page says why. Otherwise a newly connected account would
+report its whole spend as growth.
 
 ### 7.4 Rankings window
 
@@ -646,6 +664,10 @@ Meta only returns buckets in which an ad delivered, so each ad's raw series has 
 different length and start. **Element-wise summing would add week 3 of one ad to
 week 1 of another.** Every ad is projected onto the full sorted set of
 `bucket_start` values, zero-filled — which is also the truthful value.
+
+Refreshes with different `--since` dates leave overlapping weekly series behind.
+When another platform is in the report, `_shared_weeks()` keeps one weekly cycle that
+every platform has, inside the reporting window.
 
 ### 7.6 Daily series is SPARSE
 
@@ -844,6 +866,9 @@ Scroll-stop    = 100 * Σvideo_3s / Σimpressions_of_video_ads_only
 Cost / 3s view = Σspend / Σvideo_3s
 ```
 
+`video_3s` and `thruplays` hold 2-second and 6-second views on TikTok. The labels
+follow the ads on screen; see §12.3.
+
 **Scroll-stop's denominator is the load-bearing detail.** Static and catalog-image
 ads can never register a 3-second view, so including their impressions drags the
 rate toward zero for reasons unrelated to the creative. Only ads with
@@ -1002,6 +1027,10 @@ intel perf-dashboard --competitor jdsports --competitor finishline \
   --min-impressions 1000 --open
 ```
 
+For a TikTok account add `--platform tiktok` to `perf-ingest` and `perf-series` and
+pass the advertiser id as `--account`. Use the same `--since` and `--until` for every
+account on every platform.
+
 ### 9.2 Multi-account refresh script
 
 Model on [scripts/refresh_jdsports_perf.sh](scripts/refresh_jdsports_perf.sh).
@@ -1010,7 +1039,8 @@ Shape:
 ```bash
 export INTEL_DB_PATH="$ROOT/data/<client>.db"
 export INTEL_DATA_DIR="$ROOT/data/<client>_assets"
-ACCOUNTS=( "acct_id|competitor_id|Human Name|--max-previews 30" ... )
+ACCOUNTS=( "acct_id|competitor_id|Human Name|--max-previews 30"
+           "advertiser_id|competitor_id|Human Name||tiktok" ... )   # platform defaults to meta
 # three passes in order: summary → weekly → daily
 # 20s cooldown between every account call — the app-level rate limiter is real
 ```
@@ -1102,3 +1132,83 @@ from a checkout 404s the images. See [NETLIFY.md](NETLIFY.md).
    cart/checkout are web-equivalent. The gap is real, not a bug.
 9. **The dashboard is a snapshot.** Re-running ingest for the same window
    overwrites in place; there is no history of what a metric read last week.
+
+---
+
+## 12. Platforms beyond Meta
+
+Every owned ad has a `platform`. All platforms share the same tables, taxonomy and
+dashboard, and [owned_platforms.py](src/intel/adapters/owned_platforms.py) holds
+everything that differs. When a platform other than Meta is in the report, the page
+gains a Platform filter, a Platform table, a platform-against-platform funnel and a
+note on what is not comparable. A Meta-only report renders as it did before.
+
+### 12.1 TikTok access
+
+1. Create an app at TikTok for Business (Marketing API) with read access to ad
+   account information, ads management, reporting, creative assets, audiences and
+   identities (the last one is for Spark Ads). TikTok reviews the app before it works.
+2. Put its id and secret in `.env` as `TIKTOK_APP_ID` and `TIKTOK_APP_SECRET`.
+3. `intel tiktok-auth --redirect-uri <registered redirect URL>` prints the sign-in
+   link. The person who approves it must have access to the ad accounts.
+4. `intel tiktok-auth --auth-code <code>` saves `TIKTOK_ACCESS_TOKEN` to `.env` and
+   lists the advertiser ids the token can read.
+
+### 12.2 TikTok endpoints
+
+All against `https://business-api.tiktok.com/open_api/v1.3/`, with the token in an
+`Access-Token` header. Errors come back as HTTP 200 with a nonzero `code`.
+
+| Endpoint | Used for | If it is refused |
+|---|---|---|
+| `report/integrated/get/` | metrics per ad, daily series | ingest stops |
+| `ad/get/` | copy, format, asset ids | ingest stops |
+| `adgroup/get/`, `dmp/custom_audience/list/`, `tool/targeting/info/` | audience facets | facets stay as they were, with a warning |
+| `file/video/ad/info/`, `file/image/ad/info/`, `identity/video/info/` | covers, video files, Spark Ad posts | ad is kept without the asset, with a warning |
+| `advertiser/info/` | account name, currency | name falls back to the id |
+
+A daily report covers at most 30 days per request, so weekly and daily series are
+pulled in day-level chunks and weekly buckets are added up locally from `--since`.
+If TikTok refuses a metric for an account, it is dropped from the request and
+reported as a warning.
+
+### 12.3 What the shared columns hold
+
+| Column | Meta | TikTok |
+|---|---|---|
+| `clicks` | all clicks on the ad | `engagements` (all clicks, likes and profile taps included) |
+| `link_clicks` | link clicks | `clicks` (clicks to the destination) |
+| `video_3s` | 3-second views | 2-second views |
+| `thruplays` | ThruPlays | 6-second views |
+| `purchases`, `revenue` | website, app and offline | website, app and TikTok Shop |
+| `attribution_json` | per-window counts | empty: only the account's own setting is stored |
+| `*_ranking` | ad relevance diagnostics | empty: TikTok does not grade ads |
+| `extra_json` | `action_type` counts | `events` (normalized conversions) and `tiktok` (raw metrics) |
+
+Each platform credits conversions to itself, so blended conversions and ROAS count an
+order twice when both platforms claim it. The page says this whenever both are on screen.
+
+### 12.4 TikTok limits
+
+- `ad/get/` does not return GMV Max ads. Their metrics are stored if the report
+  includes them, without copy or creative.
+- Smart+ ads are reported per creative, so one Smart+ ad can be several rows.
+- TikTok Ads Manager has no confirmed link to a single ad. The button on a card opens
+  the account and shows the ad id to search for.
+- Vision analysis reads the cover frame, as it does for Meta video.
+- Amounts stay in the account's currency. `perf-ingest` warns when it is not USD; do
+  not mix currencies in one report.
+
+### 12.5 Adding a platform
+
+1. Write `<name>_account.py`: fetch metrics per ad for a date range and return rows
+   with the keys of `upsert_ad_performance`. Put conversions in
+   `extra_json["events"]` under the family names in
+   [conversion_events.py](src/intel/synthesis/conversion_events.py).
+2. Write `<name>_account_ingest.py` with an `ingest_account()` that takes the same
+   arguments and returns the same dict as the TikTok one. Store creatives with source
+   `<name>_owned`, which keeps them out of competitive readouts.
+3. Add a `Platform` to `PLATFORMS` in `owned_platforms.py`. State what its hook, hold
+   and purchase counts mean: the dashboard labels are built from those fields.
+4. Add a check script with a fake API, as in
+   [check_tiktok_account.py](scripts/check_tiktok_account.py).

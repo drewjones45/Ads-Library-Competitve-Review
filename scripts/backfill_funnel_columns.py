@@ -62,9 +62,14 @@ def main() -> None:
     updates, totals, skipped = [], {k: 0.0 for k in STEPS}, 0
     for r in rows:
         try:
-            actions = (json.loads(r["extra_json"]) or {}).get("actions")
-        except (ValueError, TypeError):
+            blob = json.loads(r["extra_json"]) or {}
+            actions = blob.get("actions")
+        except (ValueError, TypeError, AttributeError):
             skipped += 1
+            continue
+        if "events" in blob:
+            # Another platform's row. Its adapter filled these columns, and it has
+            # no Meta actions to rebuild them from, so this would zero them.
             continue
         vals = {col: _action_value(actions, names) for col, names in STEPS.items()}
         for k, v in vals.items():

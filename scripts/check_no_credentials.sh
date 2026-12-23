@@ -37,6 +37,7 @@ PATTERNS=(
   '(AKIA|ASIA)[0-9A-Z]{16}'
   '[?&](X-Amz-Signature|Signature)=[A-Za-z0-9%+/]{20,}'
   '(access_token|ACCESS_TOKEN)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?EAA[A-Za-z0-9]{80,}'
+  'TIKTOK_(ACCESS_TOKEN|APP_SECRET)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9]{30,}'
 )
 
 if [[ $STAGED -eq 1 ]]; then

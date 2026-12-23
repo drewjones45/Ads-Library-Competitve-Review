@@ -1,4 +1,4 @@
-"""Creative-performance dashboard for owned Meta ad accounts.
+"""Creative-performance dashboard for owned ad accounts (Meta, TikTok).
 
 Answers the question the competitor dashboards structurally cannot: *which
 creative attributes actually correlate with performance*. It joins first-party
@@ -19,6 +19,10 @@ Two honesty constraints shape the whole module:
 
 Metrics are impression-weighted, not row-averaged: averaging per-ad CTRs would
 let a 200-impression ad swing the mean as hard as a 2M-impression one.
+
+Platform wording and controls appear only when an account other than Meta is in
+the report. A Meta-only build renders exactly what it did before there was a
+second platform.
 """
 from __future__ import annotations
 
@@ -27,8 +31,11 @@ import json
 import logging
 import sqlite3
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Any
+
+from ..adapters.owned_platforms import PLATFORMS
 
 log = logging.getLogger("intel.performance_dashboard")
 
@@ -76,7 +83,133 @@ def _norm(v: Any) -> str | None:
     return str(v)
 
 
-def _pick_windows(conn: sqlite3.Connection) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
+Window = tuple[str, str]
+
+
+def _label(platform: str) -> str:
+    return PLATFORMS[platform].label if platform in PLATFORMS else platform.title()
+
+
+def _brand_filter(competitor_ids: list[str] | None) -> tuple[str, list[Any]]:
+    if not competitor_ids:
+        return "", []
+    return (f" AND oa.competitor_id IN ({','.join('?' * len(competitor_ids))})",
+            list(competitor_ids))
+
+
+def _windows_by_platform(conn: sqlite3.Connection,
+                         competitor_ids: list[str] | None) -> dict[str, set[Window]]:
+    sql, params = _brand_filter(competitor_ids)
+    out: dict[str, set[Window]] = {}
+    for r in conn.execute(
+        "SELECT DISTINCT oa.platform, p.date_start, p.date_stop "
+        "FROM ad_performance p JOIN owned_ads oa ON oa.platform_ad_id = p.platform_ad_id "
+        f"WHERE p.date_start IS NOT NULL{sql}", params,
+    ):
+        out.setdefault(r["platform"], set()).add((r["date_start"], r["date_stop"]))
+    return out
+
+
+def _report_period(
+    conn: sqlite3.Connection, competitor_ids: list[str] | None,
+) -> tuple[Window | None, Window | None, list[str]]:
+    """The reporting window, the one to compare it against, and what to disclose.
+
+    With Meta alone this is `_pick_windows`. With another platform in the
+    database, the rule is the same but only windows every platform has are
+    eligible: putting 90 days of Meta beside 30 days of TikTok would show TikTok
+    as the small channel for reasons that have nothing to do with TikTok.
+    """
+    if not conn.execute(
+            "SELECT 1 FROM owned_ads WHERE platform != 'meta' LIMIT 1").fetchone():
+        return (*_pick_windows(conn), [])
+
+    by = _windows_by_platform(conn, competitor_ids)
+    if not by:
+        return None, None, []
+    every = set().union(*by.values())
+    shared = set.intersection(*by.values())
+    pool = shared or every
+    stop = max(w[1] for w in pool)
+    current = min((w for w in pool if w[1] == stop), key=lambda w: w[0])
+
+    notes: list[str] = []
+    span = f"{current[0]} to {current[1]}"
+    for p in sorted(by):
+        if current not in by[p]:
+            notes.append(
+                f"{_label(p)} is missing from this report: it has no data for {span}. Run "
+                f"perf-ingest for it with --since {current[0]} --until {current[1]}.")
+        elif max(w[1] for w in by[p]) > stop:
+            others = ", ".join(_label(q) for q in sorted(by) if q != p)
+            notes.append(
+                f"{_label(p)} has data up to {max(w[1] for w in by[p])}, but the report stops "
+                f"at {stop}, the latest window {others} also covers.")
+
+    earlier = [w for w in every if w[1] <= current[0]]
+    earlier = [w for w in earlier if w in shared] or earlier
+    prior = max(earlier, key=lambda w: (w[1], w[0])) if earlier else None
+    return current, prior, notes
+
+
+def _series_notes(rows: list[dict], days: list[str]) -> list[str]:
+    """What the weekly and daily charts leave out, by platform."""
+    by: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by[r["platform"]].append(r)
+    notes = []
+    for grain, key, step, charts in (
+            ("weekly", "series", 7, "the tile sparklines leave"),
+            ("daily", "_daily", 1, "scale/kill and early read leave")):
+        without = [p for p in sorted(by) if not any(r.get(key) for r in by[p])]
+        if without and len(without) < len(by):
+            notes.append(
+                f"No {grain} series for {' or '.join(_label(p) for p in without)}, so {charts} "
+                f"it out. Run perf-series --increment {step} for it.")
+    first = {p: min(d[0][0] for d in (r.get("_daily") for r in by[p]) if d)
+             for p in sorted(by) if any(r.get("_daily") for r in by[p])}
+    if first and max(first.values()) - min(first.values()) > 7:
+        notes.append("Daily history, which scale/kill adds up, starts "
+                     + " and ".join(f"{days[i]} on {_label(p)}" for p, i in first.items()) + ".")
+    return notes
+
+
+def _shared_weeks(conn: sqlite3.Connection, competitor_ids: list[str] | None,
+                  window: Window) -> tuple[list[str], str | None]:
+    """Weekly buckets inside the window that every platform has, on one cycle.
+
+    Refreshes run with different --since dates leave overlapping weekly series
+    behind, one starting on Tuesdays and the next on Wednesdays, say. One
+    platform overlaps itself evenly, so its line still reads. Add a platform that
+    is on only one of those cycles and the total jumps every other point.
+    """
+    sql, params = _brand_filter(competitor_ids)
+    starts: dict[str, set[str]] = defaultdict(set)
+    for r in conn.execute(
+        "SELECT DISTINCT oa.platform, s.bucket_start FROM ad_performance_series s "
+        "JOIN owned_ads oa ON oa.platform_ad_id = s.platform_ad_id "
+        f"WHERE s.bucket_start BETWEEN ? AND ?{sql}", [*window, *params],
+    ):
+        starts[r["platform"]].add(r["bucket_start"])
+    if not starts:
+        return [], None
+
+    def cycle(day: str) -> int:
+        return date.fromisoformat(day).toordinal() % 7
+
+    every = set().union(*starts.values())
+    common = set.intersection(*({cycle(d) for d in ds} for ds in starts.values()))
+    if not common:
+        return sorted(every), (
+            "Weekly buckets start on different days for "
+            + " and ".join(_label(p) for p in sorted(starts))
+            + ", so the tile sparklines zigzag. Re-run perf-series --increment 7 with the "
+              f"same --since ({window[0]}) for each.")
+    keep = cycle(window[0]) if cycle(window[0]) in common else min(common)
+    return sorted(d for d in every if cycle(d) == keep), None
+
+
+def _pick_windows(conn: sqlite3.Connection) -> tuple[Window | None, Window | None]:
     """Choose the reporting window and the period to compare it against.
 
     `ad_performance` can hold several overlapping windows — a 90-day pull and a
@@ -111,7 +244,7 @@ def _fetch(conn: sqlite3.Connection, competitor_ids: list[str] | None) -> list[d
     is preferred when present because it is the ad as actually served; otherwise
     the first analyzed asset wins.
     """
-    current, prior = _pick_windows(conn)
+    current, prior, notes = _report_period(conn, competitor_ids)
     where_parts, params = [], []
     if competitor_ids:
         where_parts.append(f"oa.competitor_id IN ({','.join('?' * len(competitor_ids))})")
@@ -123,7 +256,7 @@ def _fetch(conn: sqlite3.Connection, competitor_ids: list[str] | None) -> list[d
     where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
     rows = conn.execute(f"""
-        SELECT oa.platform_ad_id, oa.competitor_id, oa.account_name, oa.ad_name,
+        SELECT oa.platform_ad_id, oa.platform, oa.competitor_id, oa.account_name, oa.ad_name,
                oa.campaign_name, oa.creative_class, oa.object_type, oa.cta_type,
                oa.title, oa.body, oa.account_id,
                oa.audience_stage, oa.audience_gender, oa.audience_age,
@@ -166,6 +299,12 @@ def _fetch(conn: sqlite3.Connection, competitor_ids: list[str] | None) -> list[d
             "SELECT DISTINCT bucket_start FROM ad_performance_series ORDER BY 1"
         ).fetchall()
     ]
+    beyond_meta = current and any(
+        r["platform"] != "meta" and (r["impressions"] or r["spend"]) for r in rows)
+    if beyond_meta:
+        all_buckets, uneven = _shared_weeks(conn, competitor_ids, current)
+        if uneven:
+            notes.append(uneven)
     bidx = {b: i for i, b in enumerate(all_buckets)}
     n_b = len(all_buckets)
     series_by_ad: dict[str, dict[str, list[float]]] = {}
@@ -194,7 +333,11 @@ def _fetch(conn: sqlite3.Connection, competitor_ids: list[str] | None) -> list[d
     out: list[dict] = []
     for r in rows:
         d = dict(r)
-        d["_rank"] = ranks["by_ad"].get(d["platform_ad_id"])
+        # Only Meta grades ads. Another platform's ads share the rating window
+        # and would otherwise plot as Meta ads that Meta declined to rate.
+        d["_rank"] = (ranks["by_ad"].get(d["platform_ad_id"])
+                      if d["platform"] not in PLATFORMS or PLATFORMS[d["platform"]].rankings
+                      else None)
         d["_daily"] = daily.get(d["platform_ad_id"])
         # Prefer the rendered preview's analysis; fall back to any analyzed asset.
         cre = conn.execute("""
@@ -233,9 +376,11 @@ def _fetch(conn: sqlite3.Connection, competitor_ids: list[str] | None) -> list[d
         ]
         if not d["asset_path"] and d["gallery"]:
             # No analyzed creative (typically a DPA ad) — still show whatever
-            # asset exists so the drill-down isn't blank.
-            d["asset_path"] = d["gallery"][0]["p"]
-            d["asset_type"] = d["gallery"][0]["t"]
+            # asset exists so the drill-down isn't blank. A still before a video
+            # file: this path is the card's thumbnail.
+            pick = next((g for g in d["gallery"] if g["t"] != "video"), d["gallery"][0])
+            d["asset_path"] = pick["p"]
+            d["asset_type"] = pick["t"]
         # An ad in owned_ads that did not deliver in this window (e.g. it only
         # ran in the comparison period) has no metrics here — drop it rather
         # than carrying a phantom zero-impression row into the tables.
@@ -248,6 +393,10 @@ def _fetch(conn: sqlite3.Connection, competitor_ids: list[str] | None) -> list[d
         d["_rank_window"] = ranks["window"]
         d["_days"] = days
         out.append(d)
+    if beyond_meta:
+        notes += _series_notes(out, days)
+    for d in out:
+        d["_notes"] = notes
     return out
 
 
@@ -355,7 +504,7 @@ def _fetch_prior(conn: sqlite3.Connection, prior: tuple[str, str] | None,
         where.append(f"oa.competitor_id IN ({','.join('?' * len(competitor_ids))})")
         params.extend(competitor_ids)
     rows = conn.execute(f"""
-        SELECT oa.platform_ad_id, oa.competitor_id, oa.account_name, oa.creative_class,
+        SELECT oa.platform_ad_id, oa.platform, oa.competitor_id, oa.account_name, oa.creative_class,
                oa.audience_stage, oa.audience_gender, oa.audience_age, oa.audience_geo,
                SUM(p.impressions) im, SUM(p.spend) sp, SUM(p.clicks) ck,
                SUM(p.purchases) pu, SUM(p.revenue) rv,
@@ -563,6 +712,24 @@ TAIL_SPECS = [
     ("cp", "Campaign", "scalar"),
     ("an", "Ad set (audience)", "scalar"),
 ]
+
+# Added in front of FILTERS and META_SPECS when a platform other than Meta is in
+# the report. With one platform it would be a filter with one option.
+PLATFORM_FACET = ("pl", "Platform")
+
+
+def _platform_defs(keys: list[str]) -> dict[str, dict[str, Any]]:
+    """What the browser needs to word each platform's metrics, keyed by label."""
+    out = {}
+    for k in keys:
+        p = PLATFORMS.get(k)
+        out[_label(k)] = {
+            "hs": p.hook_secs if p else 3, "hold": p.hold if p else "Thruplay",
+            "pu": p.purchases if p else "", "attr": bool(p and p.windows),
+            "rank": bool(p and p.rankings), "direct": bool(p and p.links_to_ad),
+        }
+    return out
+
 
 CSS = """
 /* Dark is the DEFAULT here, not a prefers-color-scheme branch: this dashboard is
@@ -1054,6 +1221,80 @@ JS = r"""
   var esc=function(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});};
 
+  // --- platforms -------------------------------------------------------------
+  // The stored columns are shared, but two of them count different things on
+  // each platform: the hook is 3 seconds on Meta and 2 on TikTok, and the hold is
+  // a ThruPlay on Meta and a 6-second view on TikTok. Anything that names either
+  // one asks here, so a label always matches the ads it sits on. PLATS is empty
+  // on a Meta-only build, and these then return the Meta wording.
+  function platsIn(list){
+    var seen={}; list.forEach(function(a){ if(a.pl) seen[a.pl]=1; });
+    return Object.keys(PLATS).filter(function(k){return seen[k];});
+  }
+  function distinct(list,key){
+    var out=[]; platsIn(list).forEach(function(k){
+      if(out.indexOf(PLATS[k][key])<0) out.push(PLATS[k][key]);});
+    return out;
+  }
+  function hookWords(list){
+    var h=distinct(list,'hs'); if(!h.length) h=[3];
+    return h.length===1
+      ? {hook:h[0]+'s hook', tag:h[0]+'s view', view:h[0]+'-second view',
+         desc:h[0]+'-second video views'}
+      : {hook:'Hook', tag:'hook view', view:'hook view',
+         desc:platsIn(list).map(function(k){
+           return PLATS[k].hs+'-second ('+k+')';}).join(' or ')+' video views'};
+  }
+  function holdWord(list){
+    var h=distinct(list,'hold');
+    return !h.length?'Thruplay':(h.length===1?h[0]:'Hold');
+  }
+  function andList(xs){
+    return xs.length<2?xs.join(''):xs.slice(0,-1).join(', ')+' and '+xs[xs.length-1];
+  }
+
+  // What a reader has to know before putting two platforms side by side.
+  function renderPlatNote(pool){
+    var el=document.getElementById('platNote'); if(!el) return;
+    var ks=platsIn(pool), out=[];
+    if(ks.length>1){
+      out.push('<b>Comparing platforms:</b> spend, impressions, CPM and CTR (all clicks on '+
+        'the ad) are comparable. These are not:');
+      out.push('<b>Hook:</b> '+andList(ks.map(function(k){
+        return PLATS[k].hs+'-second views on '+esc(k);}))+
+        '. The shorter bar is easier to clear, so its scroll-stop rate reads higher for the '+
+        'same ad. The <b>hold</b> step is '+andList(ks.map(function(k){
+        return 'a '+esc(PLATS[k].hold)+' on '+esc(k);}))+'.');
+      out.push('<b>Conversions:</b> each platform credits itself, so a customer who saw ads on '+
+        'both can be counted by both, which pushes blended conversions and ROAS up. Purchases '+
+        'cover '+ks.map(function(k){return esc(PLATS[k].pu)+' on '+esc(k);}).join('; ')+'.');
+    }else if(ks.length&&!PLATS[ks[0]].rank){
+      var p=PLATS[ks[0]];
+      out.push('<b>'+esc(ks[0])+' metrics:</b> scroll-stop counts '+p.hs+'-second views, the '+
+        'hold step is a '+esc(p.hold)+', and purchases cover '+esc(p.pu)+'.');
+    }
+    var fixed=ks.filter(function(k){return !PLATS[k].attr;});
+    if(HAS_ATTR&&fixed.length){
+      out.push('<b>Attribution:</b> '+esc(andList(fixed))+' conversions are stored on the '+
+        'account’s own setting only, so the attribution selector does not move them.');
+    }
+    var gone=priorGaps(pool);
+    if(gone.length){
+      out.push('<b>Prior period:</b> no data for '+esc(andList(gone))+', so changes are not '+
+        'shown while it is in the filter. Counting it on one side only would report its whole '+
+        'spend as growth.');
+    }
+    PLAT_NOTES.forEach(function(n){ out.push('<b>Coverage:</b> '+esc(n)); });
+    el.style.display=out.length?'':'none';
+    el.innerHTML=out.join('<br>');
+  }
+  // Platforms on screen now that have nothing at all in the comparison period.
+  function priorGaps(pool){
+    if(!PADS.length) return [];
+    var then={}; PADS.forEach(function(a){ then[a.pl]=1; });
+    return platsIn(pool).filter(function(k){return !then[k];});
+  }
+
   // --- attribution -----------------------------------------------------------
   // Which window credits conversions. Only conversions move: spend, impressions,
   // clicks, CTR, CPM and scroll-stop are not attributed and never change. cv()
@@ -1139,8 +1380,9 @@ JS = r"""
     // Arbitrary events exist only on the account default window, because
     // attribution_json breaks out purchases and revenue and nothing else.
     n+=' Attribution windows are fixed to the account default while a custom '+
-       'event is selected — Meta only breaks conversions out by window for '+
-       'purchases and revenue. The <b>scale/kill</b> and <b>early read</b> '+
+       'event is selected — '+(HAS_ATTR||!platsIn(ADS).length
+         ? 'Meta only breaks conversions out by window for purchases and revenue.'
+         : 'no other window is stored for these ads.')+' The <b>scale/kill</b> and <b>early read</b> '+
        'charts, and the tile sparklines, are built on the daily and weekly '+
        'series, which store purchases only — so they do not follow this choice.';
     return n;
@@ -1153,7 +1395,7 @@ JS = r"""
     // disabled rather than left looking live and silently ignored.
     var asel=document.getElementById('attrSel');
     if(asel){
-      asel.disabled=convAttrLocked();
+      asel.disabled=convAttrLocked()||(!HAS_ATTR&&platsIn(ADS).length>0);
       if(asel.disabled){ asel.value='default'; ATTR='default'; }
       asel.closest('.chip').classList.toggle('off', asel.disabled);
     }
@@ -1245,6 +1487,10 @@ JS = r"""
     {k:'pu', lab:'Purchase'}
   ];
 
+  function stageLab(s,list){
+    return s.k==='v3'?hookWords(list).hook:(s.k==='tp'?holdWord(list):s.lab);
+  }
+
   function funnelOf(list){
     var t={im:0,v3:0,tp:0,lc:0,atc:0,ic:0,pu:0,sp:0,rv:0,vim:0,vads:0};
     for(var i=0;i<list.length;i++){var a=list[i];
@@ -1313,6 +1559,7 @@ JS = r"""
     }
     // Brand is the top-level axis and the default comparison…
     group('b','Brand');
+    if(platsIn(ADS).length) group('pl','Platform');
     // …creative-descriptive metadata (known for every ad)…
     group('cl','Creative class'); group('ot','Object type'); group('cta','CTA');
     // …then every vision-derived creative attribute (analyzable ads only),
@@ -1325,6 +1572,14 @@ JS = r"""
   // either brand is filtered out of the current pool, fillSegSelects falls back
   // to the first available option, so this is a preference, not a hard wire.
   var FN_A='b::jdsports', FN_B='b::finishline', FN_MODE='imp';
+  // With two platforms and no brand pair to fall back on, compare the platforms.
+  (function(){
+    var ks=platsIn(ADS), sp={};
+    if(ks.length<2||ADS.some(function(a){return a.b==='jdsports';})) return;
+    ADS.forEach(function(a){ sp[a.pl]=(sp[a.pl]||0)+(a.sp||0); });
+    ks.sort(function(x,y){return sp[y]-sp[x];});
+    FN_A='pl::'+ks[0]; FN_B='pl::'+ks[1];
+  })();
 
   function fillSegSelects(pool){
     var opts=segOptions(pool);
@@ -1350,8 +1605,12 @@ JS = r"""
     return p>=10?p.toFixed(0)+'%':(p>=1?p.toFixed(1)+'%':p.toFixed(2)+'%');
   }
 
-  function funnelHTML(seg,colorVar,other){
+  function funnelHTML(seg,colorVar,other,otherList){
     var t=funnelOf(seg.list);
+    // Hook-to-hold is a different step on each platform, so a gap there between
+    // two platforms is a difference in definitions and not a leak.
+    var sameHold=!otherList||(holdWord(seg.list)===holdWord(otherList)&&
+      hookWords(seg.list).hook===hookWords(otherList).hook);
     if(!t.im) return '';
     // Leak = the stage where this side converts worst RELATIVE to the other
     // side. With no comparison, fall back to the worst absolute step drop.
@@ -1360,7 +1619,7 @@ JS = r"""
     // otherwise always look like the problem.
     var leak=null, worst=0;
     STAGES.forEach(function(s,i){
-      if(!i) return;
+      if(!i||(s.vid&&!sameHold)) return;
       var mine=t.steps[s.k];
       if(mine===null||mine===undefined||!isFinite(mine)) return;
       if(other){
@@ -1395,7 +1654,7 @@ JS = r"""
       var w=Math.max(r?Math.pow(r,0.42)*maxW:0, v>0?2:0);
       var isLeak=leak===s;
       html+='<div class="stg'+(isLeak?' leak':'')+'">'+
-        '<div class="lab"><span>'+esc(s.lab)+
+        '<div class="lab"><span>'+esc(stageLab(s,seg.list))+
           (s.vid?'<span class="vn" title="denominator is video-ad impressions only"> · of video</span>':'')+
           '</span><b>'+fmtRate(shown)+'<span class="vn"> · '+num(v)+'</span></b></div>'+
         '<div class="bar" style="width:'+w.toFixed(1)+'%;background:'+colorVar+
@@ -1406,11 +1665,11 @@ JS = r"""
       var mine=t.steps[leak.k];
       var msg;
       if(other){
-        msg='<b>Biggest gap — '+esc(leak.lab)+'.</b> '+fmtRate(mine)+
+        msg='<b>Biggest gap — '+esc(stageLab(leak,seg.list))+'.</b> '+fmtRate(mine)+
           ' of the previous step converts here, vs '+fmtRate(other.steps[leak.k])+
           ' for the other side — '+(100*worst).toFixed(0)+'% behind.';
       }else{
-        msg='<b>Largest drop — '+esc(leak.lab)+'.</b> '+
+        msg='<b>Largest drop — '+esc(stageLab(leak,seg.list))+'.</b> '+
           fmtRate(1-mine)+' of the previous step is lost here.';
       }
       html+='<div class="leakmsg">'+msg+'</div>';
@@ -1428,16 +1687,27 @@ JS = r"""
     var host=document.getElementById('funnels');
     if(!A){host.innerHTML='<div class="empty">No ads match this filter.</div>';return;}
     var tA=funnelOf(A.list), tB=B?funnelOf(B.list):null;
-    host.innerHTML=funnelHTML(A,'var(--sA)',tB)+(B?funnelHTML(B,'var(--sB)',tA):'');
+    host.innerHTML=funnelHTML(A,'var(--sA)',tB,B&&B.list)+
+      (B?funnelHTML(B,'var(--sB)',tA,A.list):'');
+    var shown=A.list.concat(B?B.list:[]), hw=hookWords(shown), ks=platsIn(shown);
+    // Meta is the platform whose purchase count holds orders that were never
+    // online. Its wording stays as it was wherever Meta is the only platform.
+    var pu=(!ks.length||(ks.length===1&&PLATS[ks[0]].rank))
+      ? '<b>Purchase</b> counts Meta’s <em>omni</em> conversions '+
+        '(the same basis as the ROAS tiles above), which includes in-store and offline orders — '+
+        'those never passed through an on-site checkout, so the last step is not strictly a subset '+
+        'of the one above it. '
+      : '<b>Purchase</b> covers '+ks.map(function(k){
+          return esc(PLATS[k].pu)+(ks.length>1?' on '+esc(k):'');}).join('; ')+
+        ' (the same basis as the ROAS tiles above). Orders that skip an on-site checkout are in it, so the last step is not '+
+        'strictly a subset of the one above it. ';
     document.getElementById('fnNote').innerHTML=
       '<b>Reading this:</b> bar length is each stage’s share of its own denominator. '+
-      '<b>3s hook</b> and <b>thruplay</b> are divided by the impressions of video ads only — '+
-      'a static or catalog image can never register a 3-second view, so pooling it into the '+
+      '<b>'+hw.hook+'</b> and <b>'+holdWord(shown).toLowerCase()+'</b> are divided by the '+
+      'impressions of video ads only — '+
+      'a static or catalog image can never register a '+hw.view+', so pooling it into the '+
       'denominator would show a drop-off that is really just media mix. The remaining stages '+
-      'are over all impressions. <b>Purchase</b> counts Meta’s <em>omni</em> conversions '+
-      '(the same basis as the ROAS tiles above), which includes in-store and offline orders — '+
-      'those never passed through an on-site checkout, so the last step is not strictly a subset '+
-      'of the one above it. Leaks are flagged on step-to-step conversion, not share of '+
+      'are over all impressions. '+pu+'Leaks are flagged on step-to-step conversion, not share of '+
       'impressions, and only when a side is at least 15% behind its comparison.';
   }
 
@@ -1467,8 +1737,10 @@ JS = r"""
       pts.push({g:a.R[RANK_FIELD]||'UNKNOWN', roas:a.R.rv/a.R.sp,
                 sp:a.R.sp, nm:a.nm, id:a.id});
     });
+    var ungraded=platsIn(pool).filter(function(k){return !PLATS[k].rank;});
     if(!pts.length){
-      host.innerHTML='<div class="empty">No rated ads in this filter.</div>';
+      host.innerHTML='<div class="empty">No rated ads in this filter.'+
+        (ungraded.length?' '+esc(andList(ungraded))+' does not grade ads.':'')+'</div>';
       note.innerHTML=''; return;
     }
     var groups=RANK_ORDER.filter(function(g){
@@ -1541,7 +1813,9 @@ JS = r"""
       (clipped?'<b>'+clipped+'</b> ad'+(clipped===1?'':'s')+' above '+yMax.toFixed(1)+
         'x ROAS '+(clipped===1?'is':'are')+' drawn at the ceiling so the rest stays readable. ':'')+
       'Grade and return are correlated across ads that already survived budget decisions — '+
-      'this is not evidence that improving a grade would raise ROAS.';
+      'this is not evidence that improving a grade would raise ROAS.'+
+      (ungraded.length?' Only Meta ads are plotted: '+esc(andList(ungraded))+
+        ' does not grade ads.':'');
   }
 
   // =========================================================== scale / kill ===
@@ -1719,6 +1993,8 @@ JS = r"""
   // animation stutter. They refresh in full the moment playback pauses or ends.
   function renderSK(pool, light){
     var host=document.getElementById('skPlot');
+    var hw=hookWords(pool);
+    SK_MET.cpv.lab='Cost / '+hw.tag;
     // The metric segs ship with CPA pre-marked in the static markup. Sync them to
     // the metric actually in use, so the data-driven default (see SK_HASCONV)
     // does not leave the button bar disagreeing with the axis. Done before any
@@ -1750,7 +2026,7 @@ JS = r"""
     if(!DAYS.length||!withDaily.length){
       host.innerHTML='<div class="empty">'+
         (skDef().video&&nonVideo
-          ? 'No video ads in this filter — cost per 3-second view only applies to ads that '+
+          ? 'No video ads in this filter — cost per '+hw.view+' only applies to ads that '+
             'served video.'
           : 'No daily data for this filter — run '+
             '<code>intel perf-series --increment 1</code> to populate it.')+'</div>';
@@ -1774,7 +2050,7 @@ JS = r"""
       host.innerHTML='<div class="empty">No <b>'+esc(skDef().lab)+'</b> to plot — '+
         'this account reported no '+(SK_METRIC==='cpa'?'purchases':'data for this metric')+
         ' in the window, so every ad&rsquo;s '+esc(skDef().lab)+' is undefined. '+
-        'Switch the metric to CPM or cost per 3-second view.</div>';
+        'Switch the metric to CPM or cost per '+hw.view+'.</div>';
       document.getElementById('skZones').innerHTML='';
       document.getElementById('skTl').style.display='none';
       document.getElementById('skNote').innerHTML='';
@@ -1950,7 +2226,7 @@ JS = r"""
     var lab=skDef().lab, mfmt=skFmt;
     // The countable event behind each metric's confidence band, for the note.
     var noun={cpa:'conversions', roas:'conversions',
-              cpm:'thousand impressions', cpv:'3-second views'}[SK_METRIC];
+              cpm:'thousand impressions', cpv:hw.view+'s'}[SK_METRIC];
     var lbl={'__new__':'launched during this window',
              '__prior__':'launched before this window'}[SK_LAUNCH] ||
              (SK_LAUNCH?('launched in '+SK_LAUNCH):'');
@@ -1992,7 +2268,7 @@ JS = r"""
     document.getElementById('skNote').innerHTML= launchLine + adjLine + readLine +
       (skDef().video&&nonVideo
         ? '<br><br><b>'+nonVideo+'</b> non-video ad'+(nonVideo===1?'':'s')+' '+
-          (nonVideo===1?'is':'are')+' excluded — a 3-second view is a video-only event.'
+          (nonVideo===1?'is':'are')+' excluded — a '+hw.view+' is a video-only event.'
         : '')+
       '<br><br><b>Launch date</b> is when the asset was created in the ad account, not when '+
       'it first delivered inside this window — '+
@@ -2408,7 +2684,14 @@ JS = r"""
   function shots(a){
     var g=(a.g||[]).filter(function(x){return x.p;});
     if(!g.length) return a.img?[{t:a.at||'image',p:a.img}]:[];
-    return g;
+    // A cover whose video file is also here is that video's poster, not a second
+    // piece of creative. Counting both would call one video two variants.
+    return g.filter(function(x){return !(x.t==='video_thumb'&&videoFor(x,g));});
+  }
+  function videoFor(thumb,g){
+    var m=/video_thumb_(\d+)\./.exec(thumb.p); if(!m) return null;
+    return g.filter(function(x){
+      return x.t==='video'&&x.p.indexOf('video_'+m[1]+'.')>=0;})[0]||null;
   }
   function nVideos(a){
     return shots(a).filter(function(x){return x.t==='video'||x.t==='video_thumb';}).length;
@@ -2423,9 +2706,13 @@ JS = r"""
     var img=a.img
       ? '<button class="shot" type="button" data-ad="'+esc(a.id)+'" '+
           'aria-label="Open creative for '+esc(a.nm||'this ad')+'">'+
-          '<img class="thumb" loading="lazy" src="'+esc(a.img)+'" alt="">'+badge+'</button>'
+          // The video itself stands in when the ad has a file and no cover.
+          (/\.mp4($|\?)/i.test(a.img)
+            ? '<video class="thumb" muted playsinline preload="metadata" src="'+esc(a.img)+'"></video>'
+            : '<img class="thumb" loading="lazy" src="'+esc(a.img)+'" alt="">')+badge+'</button>'
       : '<div class="noimg">no fixed creative<br>(catalog / dynamic ad)</div>';
     var pills='<span class="pill'+(a.cl==='analyzable'?'':' dpa')+'">'+esc(a.cl==='analyzable'?(a.at||'creative'):a.cl)+'</span>';
+    if(a.pl) pills='<span class="pill">'+esc(a.pl)+'</span>'+pills;
     if(a.stage) pills+='<span class="pill aud">'+esc(a.stage)+'</span>';
     return '<div class="asset">'+img+'<div class="body">'+pills+
       '<div class="nm" title="'+esc(a.nm)+'">'+esc(a.nm||'(unnamed)')+'</div>'+
@@ -2498,8 +2785,9 @@ JS = r"""
   // prior population (those ads were never vision-analyzed), so only the shared
   // facets apply — which is why the comparison is honest for audience/brand
   // slices and simply broad for the rest.
-  var PFIELDS=['b','ac','stage','gen','geo','age','cl'];
-  function priorAgg(){
+  var PFIELDS=['b','pl','ac','stage','gen','geo','age','cl'];
+  function priorAgg(pool){
+    if(priorGaps(pool).length) return null;
     var im=0,sp=0,ck=0,pu=0,rv=0,v3=0,vim=0,n=0;
     PADS.forEach(function(a){
       for(var i=0;i<PFIELDS.length;i++){
@@ -2517,7 +2805,7 @@ JS = r"""
   }
 
   function renderKpis(pool, all){
-    var S=poolSeries(pool), P=priorAgg();
+    var S=poolSeries(pool), P=priorAgg(pool);
     // higherIsBetter drives the delta colour — a fall in CPM is good news.
     // Ordered as a funnel: money in, reach, cost of reach, attention, clicks,
     // click rate, conversions, conversion rate, money out, return. `f` is the
@@ -2793,7 +3081,7 @@ JS = r"""
       attrCharts(ents, base)+
       '<div class="tblwrap"><table><thead><tr><th>'+esc(label)+'</th><th>ads</th>'+
       '<th>impressions</th><th>spend</th>'+
-      '<th title="3-second video views / impressions of video ads only">scroll-stop</th>'+
+      '<th title="'+esc(hookWords(ADS).desc)+' / impressions of video ads only">scroll-stop</th>'+
       '<th>SSR idx</th><th>CTR</th><th>CTR idx</th><th>CPM</th>'+
       '<th title="'+esc(od.help)+'">'+esc(od.lab())+'</th>'+
       '<th title="100 = the current filter baseline">'+esc(od.idx())+'</th>'+
@@ -3520,6 +3808,14 @@ JS = r"""
     renderSK(pool);
     renderER();
     renderAttrNote(all);
+    renderPlatNote(pool);
+
+    // Catalog ads explain the uncovered spend on an account that has been through
+    // the creative analysis. A newly connected account has not been.
+    var unread=pool.filter(function(a){return a.cl==='analyzable'&&!a.A;});
+    var waiting=(PLAT_NOTE_ON&&unread.length)
+      ? unread.length+' more ('+money(unread.reduce(function(t,a){return t+(a.sp||0);},0))+
+        ') have a creative that is not analyzed yet or was too small to read. ' : '';
 
     var pct=all.sp?100*rd.sp/all.sp:0;
     document.getElementById('cov').innerHTML='<b>Coverage:</b> vision-attribute tables cover <b>'+
@@ -3527,6 +3823,7 @@ JS = r"""
       money(all.sp)+' spend ('+pct.toFixed(0)+'%). The rest is mostly catalog/dynamic-product ads, '+
       'whose creative is assembled per product at serve time, so there is no fixed image to analyze. '+
       'Those ads still appear in the audience &amp; metadata tables, which cover 100% of the filtered spend. '+
+      waiting+
       'Figures are impression-weighted; buckets under '+num(MINIMP)+' impressions are dropped as too thin to read.';
 
     if(!pool.length){
@@ -3604,7 +3901,9 @@ JS = r"""
       var v=document.createElement('video');
       v.src=it.p; v.controls=true; v.autoplay=true; v.playsInline=true; v.loop=false;
       // A sibling thumbnail makes a poster, so the frame is not black while it buffers.
-      var th=LB.items.filter(function(x){return x.t==='video_thumb';})[0];
+      var th=(a.g||[]).filter(function(x){
+        return x.t==='video_thumb'&&videoFor(x,[it]);})[0]||
+        LB.items.filter(function(x){return x.t==='video_thumb';})[0];
       if(th) v.poster=th.p;
       stage.appendChild(v);
     }else{
@@ -3640,6 +3939,13 @@ JS = r"""
       var cta=document.createElement('a');
       cta.className='lbcta'; cta.href=a.am; cta.target='_blank'; cta.rel='noopener';
       cta.textContent=nVideos(a)?'Play in Ads Manager →':'Open in Ads Manager →';
+      if(a.pl&&!PLATS[a.pl].direct){
+        // This link opens the account, not the ad, so hand over the id to search.
+        cta.textContent='Open '+a.pl+' Ads Manager →';
+        var aid=document.createElement('span');
+        aid.textContent='Ad ID '+a.id;
+        bar.appendChild(aid);
+      }
       cta.addEventListener('click',function(e){e.stopPropagation();});
       bar.appendChild(cta);
     }
@@ -3647,7 +3953,10 @@ JS = r"""
     if(!isMp4&&it.t==='video_thumb'){
       var note=document.createElement('div');
       note.className='lbnote';
-      note.textContent='Reference frame at Meta\u2019s thumbnail resolution. The '+
+      note.textContent=(a.pl&&!PLATS[a.pl].direct)
+        ? 'Cover frame only. '+a.pl+' did not release this video file, so the ad in '+
+          'motion lives in '+a.pl+' Ads Manager.'
+        : 'Reference frame at Meta\u2019s thumbnail resolution. The '+
         'owned-account ingest stores video thumbnails, not the video files, so '+
         'the ad in motion lives in Ads Manager.';
       stage.appendChild(note);
@@ -3908,8 +4217,6 @@ def build_performance_dashboard(
         + [(k, lab, "scalar", True) for k, lab in t.nested_attrs]
         + [(k, lab, "list", True) for k, lab in t.list_attrs]
     )
-    meta_specs = [(k, lab, kind, False) for k, lab, kind in META_SPECS]
-    tail_specs = [(k, lab, kind, False) for k, lab, kind in TAIL_SPECS]
 
     # ---------------------------------------------------------- outcomes ---
     # What this account is actually trying to buy. A retailer buys revenue and
@@ -3944,6 +4251,13 @@ def build_performance_dashboard(
             log.info("loaded creative tag overrides from %s", tags_file)
         except (json.JSONDecodeError, OSError, AttributeError) as exc:
             log.warning("ignoring unreadable %s: %s", tags_file, exc)
+
+    # Platforms with ads in this report, in registry order. `named` turns on every
+    # platform label and control; a Meta-only report leaves them all out.
+    present = {r["platform"] for r in rows}
+    plats = [p for p in PLATFORMS if p in present] + sorted(present - set(PLATFORMS))
+    named = plats != ["meta"]
+    notes: list[str] = rows[0].get("_notes") or []
 
     ads: list[dict[str, Any]] = []
     for r in rows:
@@ -3988,6 +4302,8 @@ def build_performance_dashboard(
             # "how has this asset performed since launch" answerable.
             "cr": (r.get("created_time") or "")[:10],
         }
+        if named:
+            rec["pl"] = _label(r["platform"])
         # Per-event conversion counts, zeros omitted. Only shipped when the
         # account has more outcomes than the purchase columns already carry, so
         # a commerce dashboard's payload is unchanged.
@@ -4015,9 +4331,9 @@ def build_performance_dashboard(
         # 404s for anyone but the page admin — and often for them too. The Ads
         # Manager deep link is the one destination guaranteed to resolve for the
         # people this dashboard is built for, and its preview pane plays the video.
-        if r.get("account_id") and rec["id"]:
-            rec["am"] = ("https://adsmanager.facebook.com/adsmanager/manage/ads"
-                         f"?act={r['account_id']}&selected_ad_ids={rec['id']}")
+        if r.get("account_id") and rec["id"] and r["platform"] in PLATFORMS:
+            rec["am"] = PLATFORMS[r["platform"]].ads_manager.format(
+                account=r["account_id"], ad=rec["id"])
         rk = r.get("_rank")
         if rk:
             rec["R"] = rk
@@ -4084,6 +4400,8 @@ def build_performance_dashboard(
                "ck": pr.get("ck") or 0, "pu": pr.get("pu") or 0,
                "rv": round(pr.get("rv") or 0, 2),
                "v3": pr.get("v3") or 0, "vp": pr.get("vp") or 0}
+        if named:
+            rec["pl"] = _label(pr["platform"])
         # Prior-period attribution, so the comparison re-weights on the same
         # window as the current period rather than reading a fixed default while
         # the current side moves — which would make every delta meaningless.
@@ -4106,7 +4424,22 @@ def build_performance_dashboard(
     analyzed = [a for a in ads if a.get("A")]
     brands = sorted({a["b"] for a in ads if a["b"]})
 
-    filt_json = json.dumps(FILTERS)
+    meta_specs = [(k, lab, kind, False) for k, lab, kind in META_SPECS]
+    tail_specs = [(k, lab, kind, False) for k, lab, kind in TAIL_SPECS]
+    if named:
+        meta_specs.insert(0, (*PLATFORM_FACET, "scalar", False))
+    filt_json = json.dumps([PLATFORM_FACET, *FILTERS] if named else FILTERS)
+
+    labels = [_label(p) for p in plats]
+    has_meta = "meta" in plats
+    secs = {PLATFORMS[p].hook_secs for p in plats if p in PLATFORMS} or {3}
+    # One hook length gets its number, several get the word. Same rule as
+    # hookWords() in the browser.
+    hook_btn = f"{min(secs)}s view" if len(secs) == 1 else "Hook view"
+    hook_of = (f"{min(secs)}-second" if len(secs) == 1 else
+               " or ".join(f"{PLATFORMS[p].hook_secs}-second ({_label(p)})"
+                           for p in plats if p in PLATFORMS))
+    hook_one = f"a {min(secs)}-second view" if len(secs) == 1 else "one"
     def _fmt(d: str) -> str:
         return d
 
@@ -4133,7 +4466,8 @@ def build_performance_dashboard(
         '<a href="#skSec" data-sec="skSec"><i></i>Scale or kill</a>'
         '<a href="#tablesSec" data-sec="tablesSec"><i></i>Creative attributes</a>'
         '<div id="secNavAttrs" class="secnav-sub"></div>'
-        '<a href="#rankSec" data-sec="rankSec"><i></i>Meta rating vs ROAS</a>'
+        + ('<a href="#rankSec" data-sec="rankSec"><i></i>Meta rating vs ROAS</a>'
+           if has_meta else "") +
         '<a href="#erSec" data-sec="erSec"><i></i>Early read vs scale</a>'
         '<a href="#tagSec" data-sec="tagSec"><i></i>Creative tag manager</a>'
         '</div></nav>'
@@ -4171,12 +4505,14 @@ def build_performance_dashboard(
         f'title="{html.escape(prior_label or "no prior period ingested")}">Prior period</button>'
         "</span></div>"
         '<div class="r2">'
-        '<span class="chip locked">Source:&nbsp;<b>Meta owned accounts</b></span>'
+        f'<span class="chip locked">Source:&nbsp;<b>{html.escape(" + ".join(labels))} '
+        'owned accounts</b></span>'
         '<span id="filterFields"></span>'
         '<button class="fbtn" id="resetFilters" type="button">Reset</button>'
         "</div>"
         '<div class="fstat" id="fstat"></div></div>'
         '<section id="kpiSec"><div class="kpis" id="kpis"></div></section>'
+        + ('<div class="note" id="platNote"></div>' if named or notes else "") +
         '<div class="note" id="attrNote"></div>'
         '<section class="viz" id="funnelSec">'
         '<h2>Conversion funnel <span class="h2sub">where the drop-off is</span></h2>'
@@ -4201,7 +4537,7 @@ def build_performance_dashboard(
         '<button class="seg on" data-m="cpa" type="button" title="Cost per purchase — lower-funnel efficiency">CPA</button>'
         '<button class="seg" data-m="roas" type="button" title="Return on ad spend">ROAS</button>'
         '<button class="seg" data-m="cpm" type="button" title="Cost per 1,000 impressions — reach efficiency for prospecting">CPM</button>'
-        '<button class="seg" data-m="cpv" type="button" title="Cost per 3-second video view — upper-funnel / hook efficiency (video ads only)">3s view</button>'
+        f'<button class="seg" data-m="cpv" type="button" title="Cost per {hook_of} video view — upper-funnel / hook efficiency (video ads only)">{hook_btn}</button>'
         "</span>"
         '<span class="flabel tgt">Target</span>'
         '<input class="tin" id="skTarget" type="number" step="0.01" min="0" '
@@ -4229,7 +4565,7 @@ def build_performance_dashboard(
         '<section id="tablesSec">'
         '<div class="note" id="cov"></div>'
         '<div id="tables"></div></section>'
-        '<section class="viz" id="rankSec">'
+        f'<section class="viz" id="rankSec"{"" if has_meta else " hidden"}>'
         '<h2>Meta rating vs ROAS <span class="h2sub">does the platform\'s own '
         "grade predict return?</span></h2>"
         '<div class="vizbar">'
@@ -4300,7 +4636,9 @@ def build_performance_dashboard(
         'you both the resolved taxonomy (hand it to the analysis prompt) and the raw edits '
         '(re-importable). Saving that file as <b>creative_tags.json</b> next to this dashboard '
         'makes it the default everyone sees on the next build. Audience and account-structure '
-        'attributes are not listed: they come from Meta\'s API, not from the creative analysis, '
+        'attributes are not listed: they come from '
+        + ("Meta\'s API" if not named else "the ad platforms\' APIs")
+        + ', not from the creative analysis, '
         'so they cannot be authored here.</div></section>'
         "<footer>The funnel, rating, scale/kill and early-read views all respond to the same "
         "filter bar as the attribute tables. Two of them deliberately use a different time "
@@ -4316,10 +4654,12 @@ def build_performance_dashboard(
         "whichever metric the <em>Outcome</em> selector holds, counting whichever event "
         "the <em>Conversion</em> selector holds; ROAS is offered only when that event "
         "actually reports revenue. Audience facets are derived from each ad set's targeting spec (custom "
-        "audiences, age, gender, geo); funnel stage is inferred, since Meta exposes no "
-        "explicit prospecting/retargeting flag. Scroll-stop rate is 3-second video views "
+        "audiences, age, gender, geo); funnel stage is inferred"
+        + (", since Meta exposes no explicit prospecting/retargeting flag. " if not named
+           else " from that spec, not reported by the platform. ") +
+        f"Scroll-stop rate is {html.escape(hook_of)} video views "
         "divided by the impressions of <em>video ads only</em> — static and catalog-image "
-        "ads cannot register a 3-second view, so including them would drag the rate down "
+        f"ads cannot register {hook_one}, so including them would drag the rate down "
         "for reasons unrelated to the creative; the bracketed number is how many ads in "
         "that bucket actually served video. These are correlations across ads that "
         "actually ran, not causal effects — attributes co-vary with budget, bidding and "
@@ -4331,13 +4671,17 @@ def build_performance_dashboard(
     path.write_text(
         "<!doctype html><html lang='en' data-theme='dark'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>Creative performance — owned Meta accounts</title>"
+        "<title>Creative performance — owned "
+        f"{html.escape(' + '.join(labels))} accounts</title>"
         f"<style>{CSS}</style></head><body><div class='wrap'>{body}</div>"
         "<div id='lightbox' role='dialog' aria-modal='true' aria-label='Ad creative'>"
         "<button class='lbclose' type='button' aria-label='Close'>&times;</button>"
         "<div class='stage'></div></div>"
         f"<script>var ADS={json.dumps(ads, separators=(',', ':'))};"
         f"var FILTERS={filt_json};"
+        f"var PLATS={json.dumps(_platform_defs(plats) if named else {})};"
+        f"var PLAT_NOTES={json.dumps(notes)};"
+        f"var PLAT_NOTE_ON={json.dumps(named)};"
         f"var META_SPECS={json.dumps(meta_specs)};"
         f"var TAIL_SPECS={json.dumps(tail_specs)};"
         f"var VISION_SPECS={json.dumps(vision_specs)};"
@@ -4360,4 +4704,5 @@ def build_performance_dashboard(
         "path": str(path), "brands": len(brands), "ads": len(ads),
         "taxonomy": t.name,
         "spend": total_spend, "analyzed": len(analyzed),
+        "platforms": labels, "notes": notes,
     }

@@ -15,14 +15,17 @@ Examples:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
 import click
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.table import Table
 
+from .adapters.owned_platforms import PLATFORMS as OWNED_PLATFORMS
 from .agent import run_agent
 from .analysis.creative import analyze_creative_image
 from .analysis.creative_batch import analyze_pending
@@ -62,7 +65,6 @@ def cli() -> None:
 @cli.command()
 def status() -> None:
     """Print db location, row counts per table, and api-key presence."""
-    import os
     t = Table(title="intel status")
     t.add_column("key"); t.add_column("value")
     t.add_row("data_dir", str(DATA_DIR))
@@ -78,6 +80,11 @@ def status() -> None:
         "META_OWNED_ACCESS_TOKEN",
         "set" if os.environ.get("META_OWNED_ACCESS_TOKEN")
         else "[dim]unset (falls back to Ad Library token)[/dim]",
+    )
+    t.add_row(
+        "TIKTOK_ACCESS_TOKEN",
+        "set" if os.environ.get("TIKTOK_ACCESS_TOKEN")
+        else "[dim]unset (needed only for TikTok ad accounts; run `intel tiktok-auth`)[/dim]",
     )
     # Whisper API key — optional, gates voice-over transcription on video ads.
     has_whisper = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("INTEL_WHISPER_API_KEY"))
@@ -1332,12 +1339,22 @@ def analytics_import_cmd(competitor_id: str, in_path: str, dataset_label: str | 
 
 
 # ----------------------------------------------------------------------------
-# Owned Meta ad-account performance
+# Owned ad-account performance
 # ----------------------------------------------------------------------------
 
+# The registry imports no client until one is used, so this stays cheap at startup.
+_platform_option = click.option(
+    "--platform", "platform_key", default="meta", show_default=True,
+    type=click.Choice(list(OWNED_PLATFORMS)), help="ad platform the account is on")
+_account_option = click.option(
+    "--account", "account_id", required=True,
+    help="ad account id. " + "; ".join(
+        f"{p.label}: {p.account_hint}" for p in OWNED_PLATFORMS.values()))
+
+
 @cli.command("perf-ingest")
-@click.option("--account", "account_id", required=True,
-              help="Meta ad account id (numeric, no 'act_' prefix)")
+@_platform_option
+@_account_option
 @click.option("--competitor", "competitor_id", required=True,
               help="brand id in the competitor set to attribute this account to")
 @click.option("--account-name", "account_name", default=None,
@@ -1347,41 +1364,44 @@ def analytics_import_cmd(competitor_id: str, in_path: str, dataset_label: str | 
 @click.option("--since", "since", default=None, help="explicit start date YYYY-MM-DD")
 @click.option("--until", "until", default=None, help="explicit end date YYYY-MM-DD")
 @click.option("--no-previews", is_flag=True, default=False,
-              help="skip rendering ad previews (much faster; loses the best creative asset)")
+              help="Meta only: skip rendering ad previews (much faster; loses the best creative asset)")
 @click.option("--max-previews", "max_previews", default=0, show_default=True,
-              help="cap preview renders (0 = no cap). Highest-spend ads render first.")
+              help="Meta only: cap preview renders (0 = no cap). Highest-spend ads render first.")
 @click.option("--no-videos", is_flag=True, default=False,
               help="skip downloading video files (the dashboard then shows stills only)")
-def perf_ingest_cmd(account_id: str, competitor_id: str, account_name: str | None,
+def perf_ingest_cmd(platform_key: str, account_id: str, competitor_id: str,
+                    account_name: str | None,
                     days: int, since: str | None, until: str | None,
                     no_previews: bool, max_previews: int, no_videos: bool) -> None:
-    """Ingest first-party performance + creative from an owned Meta ad account.
+    """Ingest first-party performance + creative from an owned ad account.
 
     Unlike the Ad Library lane (which can only see that an ad exists), this brings
     back spend, CTR, ROAS and conversions keyed on the account's native ad id, and
     pairs each ad with whatever creative asset can actually be retrieved.
 
-    Ads land in `ads`/`creatives` under source='meta_owned', so the normal vision
-    pipeline can analyze them; existing competitor reports are untouched because
-    every report path filters to an explicit source set that excludes it.
+    Ads land in `ads`/`creatives` under source='<platform>_owned', so the normal
+    vision pipeline can analyze them; existing competitor reports are untouched
+    because every report path filters to an explicit source set that excludes it.
+
+    To compare platforms in one dashboard, ingest each account with the same
+    --since and --until: the report covers one window at a time.
     """
     from datetime import date, timedelta
-    from .adapters.meta_account_ingest import ingest_account
-    from .adapters.meta_account import MetaAccountError
     from .config import DATA_DIR
 
+    platform = OWNED_PLATFORMS[platform_key]
     if not since and not until:
         until = date.today().isoformat()
         since = (date.today() - timedelta(days=days)).isoformat()
 
     console.print(
-        f"[bold]ingesting[/bold] account {account_id} "
+        f"[bold]ingesting[/bold] {platform.label} account {account_id} "
         f"({account_name or 'unnamed'}) → brand [bold]{competitor_id}[/bold] "
         f"[dim]{since} → {until}[/dim]"
     )
     try:
         with connect() as conn:
-            res = ingest_account(
+            res = platform.ingest(
                 conn,
                 account_id=account_id,
                 account_name=account_name,
@@ -1392,15 +1412,17 @@ def perf_ingest_cmd(account_id: str, competitor_id: str, account_name: str | Non
                 max_previews=max_previews,
                 fetch_videos=not no_videos,
             )
-    except MetaAccountError as exc:
-        console.print(f"[red]✗ {exc}[/red]")
+    except platform.error as exc:
+        console.print(f"[red]✗[/red] {escape(str(exc))}")
         raise SystemExit(1)
 
     cov = res["coverage"]
-    console.print(
-        f"[green]✓[/green] {res['ads']} ads · {res['assets']} assets · "
-        f"{res['previews']}/{res['preview_attempted']} previews rendered"
-    )
+    line = f"[green]✓[/green] {res['ads']} ads · {res['assets']} assets"
+    if platform_key == "meta":
+        line += f" · {res['previews']}/{res['preview_attempted']} previews rendered"
+    console.print(line)
+    for w in res.get("warnings") or []:
+        console.print(f"  [yellow]note:[/yellow] {escape(w)}")
     if res.get("videos") or res.get("videos_gated"):
         line = f"  {res['videos']} video file(s) downloaded"
         if res.get("videos_gated"):
@@ -1470,22 +1492,25 @@ def perf_dashboard_cmd(competitor_ids: tuple[str, ...], out_dir: str,
         f"({res['brands']} brand(s) · {res['ads']} ads · ${res['spend']:,.0f} spend · "
         f"{res['analyzed']} analyzed creatives · taxonomy: {res['taxonomy']})"
     )
+    for n in res["notes"]:
+        console.print(f"  [yellow]note:[/yellow] {escape(n)}")
     if open_after:
         _open_dashboard(res['path'])
 
 
 @cli.command("perf-series")
-@click.option("--account", "account_id", required=True,
-              help="Meta ad account id (numeric, no 'act_' prefix)")
+@_platform_option
+@_account_option
 @click.option("--competitor", "competitor_id", required=True)
 @click.option("--since", "since", required=True, help="start date YYYY-MM-DD")
 @click.option("--until", "until", required=True, help="end date YYYY-MM-DD")
 @click.option("--increment", "increment", default=7, show_default=True,
               type=click.Choice(["1", "7"]), help="bucket width in days")
 @click.option("--chunk-days", "chunk_days", default=0, show_default=True,
-              help="split the window into chunks of N days (0 = auto: 15 for daily, whole window for weekly)")
-def perf_series_cmd(account_id: str, competitor_id: str, since: str, until: str,
-                    increment: str, chunk_days: int) -> None:
+              help="split the window into chunks of N days (0 = auto. Meta: 15 for daily, "
+                   "whole window for weekly. TikTok: 30, its limit)")
+def perf_series_cmd(platform_key: str, account_id: str, competitor_id: str, since: str,
+                    until: str, increment: str, chunk_days: int) -> None:
     """Ingest time-bucketed metrics for an owned account.
 
     `--increment 7` fills `ad_performance_series`, which feeds the stat-tile
@@ -1493,62 +1518,120 @@ def perf_series_cmd(account_id: str, competitor_id: str, since: str, until: str,
     timeline. They are separate tables on purpose — see the note on
     `_migrate_ad_daily_table` for what collides if they aren't.
 
-    Daily pulls are chunked because a 90-day ad-level daily query asks Meta for
-    ~90x the rows of a summary query, and these accounts reliably 500 on it
-    (retries included — it is a load failure, not a transient one). Chunks are
-    written as they arrive, so a mid-run failure keeps everything already
+    Pulls are chunked because a 90-day ad-level daily query asks for ~90x the rows
+    of a summary query: Meta reliably 500s on it (retries included, so it is a load
+    failure, not a transient one) and TikTok refuses anything over 30 days. Chunks
+    are written as they arrive, so a mid-run failure keeps everything already
     fetched instead of discarding the whole window.
+
+    Weekly buckets are counted from --since on every platform. Use the same --since
+    for each account in a dashboard, or their weeks will not line up.
     """
-    from datetime import date, timedelta
-
     from . import storage
-    from .adapters import meta_account as ma
-    from .adapters.meta_account import MetaAccountError
 
+    platform = OWNED_PLATFORMS[platform_key]
     inc = int(increment)
-    step = chunk_days or (15 if inc == 1 else 0)
     console.print(
-        f"[bold]series[/bold] account {account_id} → [bold]{competitor_id}[/bold] "
-        f"[dim]{since} → {until}, {inc}-day buckets"
-        + (f", {step}-day chunks" if step else "") + "[/dim]"
+        f"[bold]series[/bold] {platform.label} account {account_id} → "
+        f"[bold]{competitor_id}[/bold] [dim]{since} → {until}, {inc}-day buckets[/dim]"
     )
-
-    d0, d1 = date.fromisoformat(since), date.fromisoformat(until)
-    spans: list[tuple[str, str]] = []
-    if step:
-        cur = d0
-        while cur <= d1:
-            end = min(cur + timedelta(days=step - 1), d1)
-            spans.append((cur.isoformat(), end.isoformat()))
-            cur = end + timedelta(days=1)
-    else:
-        spans.append((since, until))
 
     write = storage.upsert_ad_daily if inc == 1 else storage.upsert_ad_series
     table = "ad_daily" if inc == 1 else "ad_performance_series"
-    total, failed = 0, []
-    for s, u in spans:
-        try:
-            raw = ma.fetch_series(account_id, since=s, until=u, increment=inc)
-        except MetaAccountError as exc:
-            console.print(f"  [yellow]chunk {s}→{u} failed:[/yellow] {str(exc)[:120]}")
-            failed.append((s, u))
+    total, failed, warned = 0, [], set()
+    for chunk in platform.series(account_id, since=since, until=until,
+                                 increment=inc, chunk_days=chunk_days):
+        span = f"{chunk.since}→{chunk.until}"
+        if chunk.error:
+            console.print(f"  [yellow]chunk {span} failed:[/yellow] {escape(chunk.error[:200])}")
+            failed.append((chunk.since, chunk.until))
             continue
         n = 0
         with connect() as conn:
-            for r in raw:
-                row = ma.normalize_series_row(r)
+            for row in chunk.rows:
                 if not row.get("platform_ad_id") or not row.get("date_start"):
                     continue
                 write(conn, competitor_id=competitor_id, account_id=account_id, row=row)
                 n += 1
         total += n
-        if step:
-            console.print(f"  [dim]{s}→{u}: {n} rows[/dim]")
+        console.print(f"  [dim]{span}: {n} rows[/dim]")
+        for w in chunk.warnings:
+            if w not in warned:
+                warned.add(w)
+                console.print(f"  [yellow]note:[/yellow] {escape(w)}")
 
     if failed:
         console.print(f"[yellow]⚠ {len(failed)} chunk(s) failed:[/yellow] {failed}")
     console.print(f"[green]✓[/green] {total} rows → {table}")
+    if failed and not total:
+        raise SystemExit(1)
+
+
+@cli.command("tiktok-auth")
+@click.option("--auth-code", "auth_code", default=None,
+              help="the auth_code from the redirect URL (single use, valid for an hour)")
+@click.option("--redirect-uri", "redirect_uri", default=None,
+              help="the redirect URL registered on the TikTok app")
+def tiktok_auth_cmd(auth_code: str | None, redirect_uri: str | None) -> None:
+    """Get a TikTok access token for owned-account ingest.
+
+    Run it with --redirect-uri to get the sign-in link. Approve access there, copy
+    `auth_code` out of the address you are sent back to, then run it again with
+    --auth-code. The token is written to .env and never printed.
+    """
+    from urllib.parse import urlencode
+
+    import httpx
+
+    from .adapters import tiktok_account as tt
+    from .config import ROOT
+
+    try:
+        app_id, _secret = tt.app_credentials()
+        if not auth_code:
+            if not redirect_uri:
+                console.print("[red]✗[/red] pass --redirect-uri with the redirect URL "
+                              "registered on your TikTok app")
+                raise SystemExit(1)
+            url = f"{tt.AUTH_URL}?" + urlencode(
+                {"app_id": app_id, "state": "intel", "redirect_uri": redirect_uri})
+            console.print("Open this link, sign in and approve the ad accounts:\n")
+            click.echo(url)
+            console.print("\nThen run [bold]intel tiktok-auth --auth-code <code>[/bold]")
+            return
+        with httpx.Client(timeout=60) as client:
+            token, ids = tt.exchange_auth_code(auth_code, client=client)
+            _save_env(ROOT / ".env", "TIKTOK_ACCESS_TOKEN", token)
+            os.environ["TIKTOK_ACCESS_TOKEN"] = token
+            console.print("[green]✓[/green] TIKTOK_ACCESS_TOKEN saved to .env")
+            try:
+                accounts = tt.fetch_accounts(ids, client=client)
+            except tt.TikTokAccountError:
+                accounts = {}   # names are a convenience; the ids alone are enough
+    except tt.TikTokAccountError as exc:
+        console.print(f"[red]✗[/red] {escape(str(exc))}")
+        raise SystemExit(1)
+    if not ids:
+        console.print("[yellow]no ad accounts were approved for this token[/yellow]")
+        return
+    t = Table(title="ad accounts this token can read")
+    for col in ("--account", "name", "currency", "timezone"):
+        t.add_column(col, no_wrap=col == "--account")
+    for i in ids:
+        a = accounts.get(i) or {}
+        t.add_row(i, *(escape(str(a.get(k) or "")) for k in ("name", "currency", "timezone")))
+    console.print(t)
+
+
+def _save_env(path: Path, key: str, value: str) -> None:
+    """Set one key in a .env file, readable only by its owner."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    lines = [ln for ln in lines if ln.split("=", 1)[0].removeprefix("export ").strip() != key]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.truncate(0)
+        fh.write("\n".join([*lines, f"{key}={value}"]) + "\n")
 
 
 if __name__ == "__main__":

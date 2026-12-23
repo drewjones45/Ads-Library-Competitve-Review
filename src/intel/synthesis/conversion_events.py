@@ -28,6 +28,12 @@ survives collapses by VALUE IDENTITY — if two action types have the same count
 on every single ad, they are one conversion reported twice, and listing both is
 noise. Name-matching alone would miss the 737s (no shared stem); vector-matching
 alone would split the leads. Together they get both.
+
+Platforms other than Meta skip all of that. Their adapter already knows which
+metrics make up which conversion, so it writes `extra_json.events` with this
+module's family keys (see `tiktok_account._events`), and those counts are added
+to the family Meta's aliases collapsed into. An ad belongs to one platform, so
+the two never describe the same conversion twice.
 """
 
 from __future__ import annotations
@@ -118,6 +124,10 @@ _FAMILIES: list[tuple[str, str, str, str, tuple[str, ...]]] = [
      ("search", "omni_search", "offsite_conversion.fb_pixel_search")),
     ("custom_pixel", "Custom pixel conversions", "custom conversion", "other",
      ("offsite_conversion.fb_pixel_custom",)),
+    # No Meta aliases: these only ever arrive through `extra_json.events`.
+    ("place_order", "Orders placed", "order placed", "funnel", ()),
+    ("app_install", "App installs", "install", "app", ()),
+    ("ad_group_goal", "TikTok ad-group goal results", "goal result", "other", ()),
 ]
 
 _ALIAS_TO_FAMILY: dict[str, tuple[str, str, str]] = {
@@ -157,6 +167,7 @@ class Event:
     one: str          # singular, for "cost per ___"
     kind: str
     aliases: list[str] = field(default_factory=list)
+    metrics: list[str] = field(default_factory=list)   # non-Meta metric names
     ads: int = 0
     total: float = 0.0
     value: float = 0.0
@@ -174,7 +185,7 @@ class Event:
                 # Shown in the picker's tooltip. The reader is choosing a
                 # denominator for a cost target; which raw Meta surfaces it
                 # covers is the thing that makes the number auditable.
-                "al": self.aliases[:8]}
+                "al": (self.aliases[:8 - len(self.metrics[:4])] + self.metrics[:4])}
 
 
 def _classify(action_type: str) -> tuple[str, str, str]:
@@ -258,6 +269,7 @@ def build_catalog(
     """
     counts: dict[str, dict[str, float]] = defaultdict(dict)
     values: dict[str, float] = defaultdict(float)
+    named: dict[str, dict[str, Any]] = {}
     for r in rows:
         ad_id = r.get("platform_ad_id")
         if not ad_id:
@@ -274,6 +286,14 @@ def build_catalog(
             t, v = a.get("action_type"), _f(a.get("value"))
             if t and v:
                 values[t] += v
+        for a in blob.get("events") or []:
+            t, v = a.get("event"), _f(a.get("value"))
+            if t and v:
+                n = named.setdefault(t, {"ads": 0, "n": 0.0, "v": 0.0, "metrics": {}})
+                n["ads"] += 1
+                n["n"] += v
+                n["v"] += _f(a.get("revenue"))
+                n["metrics"].update(dict.fromkeys(a.get("metrics") or []))
 
     # Pass 0 — drop conversion-set aliases outright.
     #
@@ -302,10 +322,17 @@ def build_catalog(
     events: list[Event] = []
 
     for key, label, one, kind, _aliases in _FAMILIES:
-        members = fam_members.get(key)
-        if not members:
+        members, extra = fam_members.get(key), named.get(key)
+        if not members and not extra:
             continue
-        events.append(_merge(key, label, one, kind, members, counts, values))
+        ev = (_merge(key, label, one, kind, members, counts, values) if members
+              else Event(key=key, label=label, one=one, kind=kind))
+        if extra:
+            ev.ads += extra["ads"]
+            ev.total += extra["n"]
+            ev.value += extra["v"]
+            ev.metrics = list(extra["metrics"])
+        events.append(ev)
 
     for members in by_vector.values():
         best = max(members, key=_canonical_score)
@@ -355,6 +382,7 @@ def per_ad_counts(
     always rolls up to the catalogue total.
     """
     primary = {e.aliases[0]: e.key for e in catalog if e.aliases}
+    keys = {e.key for e in catalog}
     out: dict[str, dict[str, float]] = defaultdict(dict)
     vals: dict[str, dict[str, float]] = defaultdict(dict)
     for r in rows:
@@ -375,6 +403,12 @@ def per_ad_counts(
             v = _f(a.get("value"))
             if k and v:
                 vals[ad_id][k] = vals[ad_id].get(k, 0.0) + v
+        for a in blob.get("events") or []:
+            k, v, rv = a.get("event"), _f(a.get("value")), _f(a.get("revenue"))
+            if k in keys and v:
+                out[ad_id][k] = out[ad_id].get(k, 0.0) + v
+                if rv:
+                    vals[ad_id][k] = vals[ad_id].get(k, 0.0) + rv
     return out, vals
 
 

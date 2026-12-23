@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-shot refresh of the owned-Meta performance data for the Spectrum set.
+# One-shot refresh of the owned-account performance data for the Spectrum set.
 # Mirrors refresh_jdsports_perf.sh: summary insights (+attribution) -> weekly
 # series (sparklines) -> daily series (scale/kill timeline). Cooldowns between
 # calls keep Meta's app-level rate limiter (403 "request limit reached") quiet.
@@ -31,6 +31,7 @@ fi
 # on the act_*); META_AD_LIBRARY_ACCESS_TOKEN is a different app's credential for
 # /ads_archive and is refused here, so it is only a fallback for older setups.
 if [[ -f "$ROOT/.env" ]]; then set -a; . "$ROOT/.env"; set +a; fi
+# TikTok rows need TIKTOK_ACCESS_TOKEN as well (see `intel tiktok-auth`).
 if [[ -z "${META_OWNED_ACCESS_TOKEN:-}${META_AD_LIBRARY_ACCESS_TOKEN:-}" ]]; then
   echo "no Meta token — set META_OWNED_ACCESS_TOKEN (needs ads_read on the account)" >&2; exit 1
 fi
@@ -55,7 +56,9 @@ UNTIL="${2:-$(date -u +%Y-%m-%d)}"
 SINCE="${1:-$(date -u -d '90 days ago' +%Y-%m-%d 2>/dev/null || date -u -v-90d +%Y-%m-%d)}"
 COOL=20
 
-# account_id | competitor | human-name | previews-flag
+# account_id | competitor | human-name | previews-flag | platform (default meta)
+# A TikTok account is one more row here, so that it gets the same dates as the rest:
+#   "<advertiser id>|spectrum|Spectrum TikTok||tiktok"
 # Spectrum Networks is included deliberately even though it has $0 lifetime
 # spend and returns no insights rows: if it ever activates, this picks it up
 # with no edit. Expect "0 ads" from it — that is correct, not a failure.
@@ -66,27 +69,27 @@ ACCOUNTS=(
 
 echo "############ SUMMARY INGEST ($SINCE -> $UNTIL) ############"
 for row in "${ACCOUNTS[@]}"; do
-  IFS='|' read -r acct comp name pflag <<< "$row"
+  IFS='|' read -r acct comp name pflag plat <<< "$row"
   echo "=== $name ($acct) -> $comp ==="
-  "$INTEL" perf-ingest --account "$acct" --competitor "$comp" \
+  "$INTEL" perf-ingest --platform "${plat:-meta}" --account "$acct" --competitor "$comp" \
     --account-name "$name" --since "$SINCE" --until "$UNTIL" $pflag
   echo "--- cooldown ${COOL}s ---"; sleep "$COOL"
 done
 
 echo "############ WEEKLY SERIES (sparklines) ############"
 for row in "${ACCOUNTS[@]}"; do
-  IFS='|' read -r acct comp name pflag <<< "$row"
+  IFS='|' read -r acct comp name pflag plat <<< "$row"
   echo "=== $name ($acct) -> $comp ==="
-  "$INTEL" perf-series --account "$acct" --competitor "$comp" \
+  "$INTEL" perf-series --platform "${plat:-meta}" --account "$acct" --competitor "$comp" \
     --since "$SINCE" --until "$UNTIL" --increment 7
   echo "--- cooldown ${COOL}s ---"; sleep "$COOL"
 done
 
 echo "############ DAILY SERIES (scale/kill timeline) ############"
 for row in "${ACCOUNTS[@]}"; do
-  IFS='|' read -r acct comp name pflag <<< "$row"
+  IFS='|' read -r acct comp name pflag plat <<< "$row"
   echo "=== $name ($acct) -> $comp ==="
-  "$INTEL" perf-series --account "$acct" --competitor "$comp" \
+  "$INTEL" perf-series --platform "${plat:-meta}" --account "$acct" --competitor "$comp" \
     --since "$SINCE" --until "$UNTIL" --increment 1
   echo "--- cooldown ${COOL}s ---"; sleep "$COOL"
 done

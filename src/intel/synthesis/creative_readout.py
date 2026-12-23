@@ -85,8 +85,9 @@ class CreativeRecord:
 
 
 # Ad platforms collected from PUBLIC sources (Ad Library scrape, Google ATC,
-# iSpot). Deliberately excludes 'meta_owned', which is first-party owned-account
-# data and belongs to the performance dashboard, not competitive readouts.
+# iSpot). Deliberately excludes the '<platform>_owned' sources ('meta_owned',
+# 'tiktok_owned'): first-party account data belongs to the performance dashboard,
+# not competitive readouts.
 PUBLIC_SOURCES = {"meta", "google", "tv"}
 
 

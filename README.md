@@ -78,6 +78,28 @@ intel briefings                             # list saved briefings
 intel show-briefing 3                       # render one
 ```
 
+### Creative performance for your own ad accounts
+
+`perf-dashboard` joins spend, clicks, conversions and ROAS from accounts you run to
+the creative tags on the same ads. Meta and TikTok accounts can be in one report.
+
+```bash
+# TikTok sign-in, once. Needs TIKTOK_APP_ID and TIKTOK_APP_SECRET in .env.
+intel tiktok-auth --redirect-uri <redirect URL registered on the app>
+intel tiktok-auth --auth-code <code from the address you are sent back to>
+
+# Same dates for every account, on every platform.
+intel perf-ingest --platform tiktok --account <advertiser id> --competitor <brand> \
+  --since 2026-06-17 --until 2026-09-15
+intel perf-series --platform tiktok --account <advertiser id> --competitor <brand> \
+  --since 2026-06-17 --until 2026-09-15 --increment 7   # then again with --increment 1
+
+intel perf-dashboard --out reports/<client>/<date>/performance-dashboard
+```
+
+`--platform` defaults to `meta`. Setup, metric definitions and how to add another
+platform are in [PERFORMANCE_DASHBOARD_SPEC.md](PERFORMANCE_DASHBOARD_SPEC.md).
+
 ### Creative analysis pipeline
 
 After ingesting Meta ads via the scrape path (which downloads images to `data/creative/`):
