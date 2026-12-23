@@ -949,7 +949,9 @@ white-space:nowrap}
 .stg{margin:0 0 3px}
 .stg .lab{display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px}
 .stg .lab b{font-variant-numeric:tabular-nums}
-.stg .bar{height:22px;border-radius:0 4px 4px 0;position:relative}
+/* max-width: the table bars' `.bar` rule stops at 280px, which drew a 40%
+   hook as long as 100% of impressions. */
+.stg .bar{height:22px;border-radius:0 4px 4px 0;position:relative;max-width:none}
 .stg.leak .bar{outline:2px solid var(--zBad);outline-offset:1px}
 .stg.leak .lab{color:var(--zBad)}
 .leakmsg{margin-top:12px;padding:9px 11px;border-radius:8px;font-size:12.5px;
